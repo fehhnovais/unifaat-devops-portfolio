@@ -65,6 +65,9 @@ resource "aws_s3_bucket_lifecycle_configuration" "terraform_state" {
     id     = "expire-old-state-versions"
     status = "Enabled"
 
+    # filter vazio = aplica a todos os objetos (exigido pelo provider AWS 5.x)
+    filter {}
+
     noncurrent_version_expiration {
       noncurrent_days           = 90
       newer_noncurrent_versions = 10

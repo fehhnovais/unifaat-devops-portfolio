@@ -1,0 +1,87 @@
+# CÓPIA DE REFERÊNCIA (documental), igual ao workflow que realmente roda.
+# O GitHub só executa workflows da raiz do repositório: .github/workflows/terraform-apply-aula10.yml
+# Mantenha os dois arquivos idênticos (exceto este cabeçalho).
+name: Terraform Apply Aula 10
+
+# GitOps: o merge na main é o único caminho para alterar a infraestrutura.
+# Secrets (credenciais TEMPORÁRIAS do Learner Lab, expiram a cada sessão):
+#   AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN, TF_STATE_BUCKET
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'aula-10/terraform/*.tf'
+      - 'aula-10/terraform/*.tfvars'
+      - '.github/workflows/terraform-apply-aula10.yml'
+  # Reexecução manual (útil quando as credenciais do Lab expiram)
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Nunca dois applies ao mesmo tempo, e nunca cancelar um apply em andamento.
+concurrency:
+  group: terraform-apply-aula10
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: us-east-1
+  TF_IN_AUTOMATION: 'true'
+
+jobs:
+  apply:
+    name: Terraform Apply
+    runs-on: ubuntu-latest
+    # Bônus: Environment permite exigir aprovação manual (Settings > Environments).
+    environment: aws-learner-lab
+    defaults:
+      run:
+        shell: bash
+        working-directory: aula-10/terraform
+    env:
+      TF_STATE_BUCKET: ${{ secrets.TF_STATE_BUCKET }}
+      ALLOW_DESTROY: ${{ vars.ALLOW_DESTROY }}
+    steps:
+      - name: Checkout do código
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.9.8
+          terraform_wrapper: false
+
+      - name: Configurar credenciais AWS (sessão do Learner Lab)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: terraform init
+        run: terraform init -input=false -backend-config="bucket=$TF_STATE_BUCKET"
+
+      # Bônus: trava de segurança. Destruir recursos exige ALLOW_DESTROY=true.
+      - name: Verificar se o plano destrói recursos
+        run: |
+          terraform plan -input=false -no-color -out=tfplan
+          terraform show -json tfplan > plan.json
+          DESTROYS=$(jq '[.resource_changes[]? | select(.change.actions | index("delete"))] | length' plan.json)
+          echo "Recursos a destruir: $DESTROYS"
+          if [ "$DESTROYS" -gt 0 ] && [ "$ALLOW_DESTROY" != "true" ]; then
+            echo "::error::O plan destrói $DESTROYS recurso(s). Defina a variável de repositório ALLOW_DESTROY=true para autorizar."
+            exit 1
+          fi
+
+      - name: terraform apply
+        run: terraform apply -auto-approve -input=false
+
+      - name: Resumo dos outputs
+        run: |
+          {
+            echo '## Terraform apply concluído'
+            echo '```'
+            terraform output
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

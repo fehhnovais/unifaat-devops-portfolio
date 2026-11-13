@@ -1,0 +1,218 @@
+name: CD Aula 10
+
+# Pipeline: lint -> test -> build-push (ECR) -> deploy Recreate via SSH + health check.
+# Secrets (credenciais TEMPORÁRIAS do Learner Lab, expiram a cada sessão):
+#   AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN
+#   EC2_HOST (output public_ip do Terraform), EC2_USER (ec2-user),
+#   EC2_SSH_KEY (conteúdo da labsuser.pem)
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'aula-10/technova-api/**'
+      - 'aula-10/Dockerfile'
+      - '.github/workflows/cd-aula10.yml'
+  workflow_dispatch:
+
+# Um deploy por vez, sem cancelar um em andamento.
+concurrency:
+  group: cd-aula10
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  AWS_REGION: us-east-1
+  REPO_NAME: technova-api
+  CONTAINER_NAME: technova-api
+
+jobs:
+  lint:
+    name: Lint (ESLint)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: aula-10/technova-api
+    steps:
+      - name: Checkout do código
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: aula-10/technova-api/package-lock.json
+
+      - name: Instalar dependências
+        run: npm ci
+
+      - name: Executar ESLint
+        run: npm run lint
+
+  test:
+    name: Test (Jest)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: aula-10/technova-api
+    steps:
+      - name: Checkout do código
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: aula-10/technova-api/package-lock.json
+
+      - name: Instalar dependências
+        run: npm ci
+
+      - name: Rodar testes com coverage
+        run: npm test
+
+  build-push:
+    name: Build e Push (ECR)
+    needs: [lint, test]
+    runs-on: ubuntu-latest
+    outputs:
+      image: ${{ steps.meta.outputs.image }}
+      tag: ${{ steps.meta.outputs.tag }}
+      registry: ${{ steps.ecr-login.outputs.registry }}
+    steps:
+      - name: Checkout do código
+        uses: actions/checkout@v4
+
+      - name: Configurar credenciais AWS (sessão do Learner Lab)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login no Amazon ECR
+        id: ecr-login
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Garantir repositório ECR (idempotente)
+        run: |
+          aws ecr describe-repositories --repository-names "$REPO_NAME" --region "$AWS_REGION" \
+            || aws ecr create-repository --repository-name "$REPO_NAME" \
+                 --image-scanning-configuration scanOnPush=true --region "$AWS_REGION"
+
+      - name: Definir tag da imagem (SHA do commit)
+        id: meta
+        env:
+          REGISTRY: ${{ steps.ecr-login.outputs.registry }}
+        run: |
+          TAG="sha-$(echo "$GITHUB_SHA" | cut -c1-7)"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "image=$REGISTRY/$REPO_NAME" >> "$GITHUB_OUTPUT"
+
+      - name: Build da imagem (multi-stage)
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          docker build -f aula-10/Dockerfile \
+            --build-arg APP_VERSION="$TAG" \
+            -t "$IMAGE:$TAG" -t "$IMAGE:latest" \
+            aula-10/technova-api
+
+      - name: Push (SHA + latest)
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          docker push "$IMAGE:$TAG"
+          docker push "$IMAGE:latest"
+          echo "Publicado: $IMAGE:$TAG e :latest"
+
+  deploy:
+    name: Deploy Recreate (SSH) + Health check
+    needs: build-push
+    runs-on: ubuntu-latest
+    # Bônus: Environment com aprovação manual antes do deploy.
+    environment: aws-learner-lab
+    permissions:
+      contents: write # comentário de deploy no commit
+    steps:
+      # Estratégia Recreate: stop -> rm -> pull -> run (há uma janela de indisponibilidade).
+      # O login no ECR vem ANTES do pull; a EC2 usa o LabInstanceProfile.
+      - name: Deploy via SSH
+        uses: appleboy/ssh-action@v1.2.0
+        env:
+          IMAGE: ${{ needs.build-push.outputs.image }}
+          TAG: ${{ needs.build-push.outputs.tag }}
+          REGISTRY: ${{ needs.build-push.outputs.registry }}
+          AWS_REGION: ${{ env.AWS_REGION }}
+          CONTAINER_NAME: ${{ env.CONTAINER_NAME }}
+        with:
+          host: ${{ secrets.EC2_HOST }}
+          username: ${{ secrets.EC2_USER }}
+          key: ${{ secrets.EC2_SSH_KEY }}
+          envs: IMAGE,TAG,REGISTRY,AWS_REGION,CONTAINER_NAME
+          script_stop: true
+          script: |
+            echo "==> Login no ECR"
+            aws ecr get-login-password --region "$AWS_REGION" \
+              | docker login --username AWS --password-stdin "$REGISTRY"
+
+            echo "==> Recreate: stop, rm, pull, run"
+            docker stop "$CONTAINER_NAME" || true
+            docker rm "$CONTAINER_NAME" || true
+            docker pull "$IMAGE:$TAG"
+            docker run -d --name "$CONTAINER_NAME" --restart unless-stopped \
+              -p 3000:3000 -e APP_VERSION="$TAG" "$IMAGE:$TAG"
+
+            echo "==> Health check local (até 10 tentativas)"
+            for i in $(seq 1 10); do
+              if curl -fsS http://localhost:3000/health; then
+                echo
+                echo "Health check OK na tentativa $i"
+                exit 0
+              fi
+              echo "Tentativa $i falhou, aguardando 5s..."
+              sleep 5
+            done
+            echo "Health check FALHOU"
+            docker logs --tail 50 "$CONTAINER_NAME"
+            exit 1
+
+      # Segunda verificação, de fora (runner -> EC2): prova que a porta 3000 está acessível.
+      - name: Health check externo
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          TAG: ${{ needs.build-push.outputs.tag }}
+        run: |
+          for i in $(seq 1 10); do
+            BODY=$(curl -fsS --max-time 5 "http://$EC2_HOST:3000/health" || true)
+            if echo "$BODY" | grep -q "\"version\":\"$TAG\""; then
+              echo "Health check externo OK, versão $TAG no ar:"
+              echo "$BODY"
+              exit 0
+            fi
+            echo "Tentativa $i: ainda sem a versão $TAG, aguardando 5s..."
+            sleep 5
+          done
+          echo "::error::Health check externo falhou para a versão $TAG"
+          exit 1
+
+      # Bônus: notificação no próprio commit.
+      - name: Notificar deploy no commit
+        if: success()
+        uses: actions/github-script@v7
+        env:
+          TAG: ${{ needs.build-push.outputs.tag }}
+        with:
+          script: |
+            await github.rest.repos.createCommitComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              commit_sha: context.sha,
+              body: `🚀 Deploy concluído: imagem \`${process.env.TAG}\` no ar e health check OK.`
+            });

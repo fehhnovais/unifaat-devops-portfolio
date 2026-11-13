@@ -1,0 +1,13 @@
+node_modules/
+coverage/
+.terraform/
+.terraform.lock.hcl
+*.tfstate
+*.tfstate.*
+tfplan
+plan.txt
+plan.json
+*.tfvars
+*.pem
+.env
+*.log

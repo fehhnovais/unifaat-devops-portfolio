@@ -1,0 +1,138 @@
+name: Terraform Plan Aula 10
+
+# GitOps: todo PR que mexe no Terraform recebe um plan comentado.
+# Secrets (credenciais TEMPORÁRIAS do Learner Lab, expiram a cada sessão):
+#   AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN, TF_STATE_BUCKET
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'aula-10/terraform/*.tf'
+      - 'aula-10/terraform/*.tfvars'
+      - '.github/workflows/terraform-plan-aula10.yml'
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: terraform-plan-aula10-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  AWS_REGION: us-east-1
+  TF_IN_AUTOMATION: 'true'
+
+jobs:
+  plan:
+    name: Terraform Plan
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+        working-directory: aula-10/terraform
+    env:
+      TF_STATE_BUCKET: ${{ secrets.TF_STATE_BUCKET }}
+    steps:
+      - name: Checkout do código
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.9.8
+          terraform_wrapper: false
+
+      # Learner Lab não permite OIDC/role IAM: usa as 3 credenciais de sessão.
+      - name: Configurar credenciais AWS (sessão do Learner Lab)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: terraform fmt -check
+        run: terraform fmt -check -recursive
+
+      - name: terraform init
+        run: terraform init -input=false -backend-config="bucket=$TF_STATE_BUCKET"
+
+      - name: terraform validate
+        run: terraform validate -no-color
+
+      # continue-on-error: o comentário é postado mesmo quando o plan falha.
+      - name: terraform plan
+        id: plan
+        continue-on-error: true
+        run: terraform plan -input=false -no-color -out=tfplan 2>&1 | tee plan.txt
+
+      # Bônus: conta recursos que serão destruídos.
+      - name: Detectar destroy
+        id: destroy
+        if: steps.plan.outcome == 'success'
+        run: |
+          terraform show -json tfplan > plan.json
+          COUNT=$(jq '[.resource_changes[]? | select(.change.actions | index("delete"))] | length' plan.json)
+          echo "count=$COUNT" >> "$GITHUB_OUTPUT"
+
+      # Bônus: um único comentário, atualizado a cada push (não duplica).
+      - name: Comentar o plan no PR
+        if: always() && github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        env:
+          PLAN_FILE: aula-10/terraform/plan.txt
+          PLAN_OUTCOME: ${{ steps.plan.outcome }}
+          DESTROYS: ${{ steps.destroy.outputs.count }}
+        with:
+          script: |
+            const fs = require('fs');
+            const marker = '<!-- terraform-plan-aula10 -->';
+            const ok = process.env.PLAN_OUTCOME === 'success';
+            const destroys = Number(process.env.DESTROYS || 0);
+
+            let plan = fs.existsSync(process.env.PLAN_FILE)
+              ? fs.readFileSync(process.env.PLAN_FILE, 'utf8')
+              : 'Sem saída do plan (falha antes do terraform plan).';
+            const max = 60000;
+            if (plan.length > max) {
+              plan = plan.slice(0, max) + '\n... (saída truncada)';
+            }
+
+            const aviso = destroys > 0
+              ? `> ⚠️ **Este plan DESTRÓI ${destroys} recurso(s).** O apply no merge exige a variável de repositório \`ALLOW_DESTROY=true\`.\n`
+              : '';
+            const sha = context.payload.pull_request.head.sha.slice(0, 7);
+
+            const body = [
+              marker,
+              `## ${ok ? '✅' : '❌'} Terraform Plan - aula-10`,
+              '',
+              aviso,
+              '<details><summary>Ver o plan completo</summary>',
+              '',
+              '```terraform',
+              plan,
+              '```',
+              '</details>',
+              '',
+              `*Commit \`${sha}\` - fmt, validate e plan executados pelo workflow.*`
+            ].join('\n');
+
+            const { owner, repo } = context.repo;
+            const issue_number = context.issue.number;
+            const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number });
+            const existente = comments.find((c) => c.body && c.body.includes(marker));
+
+            if (existente) {
+              await github.rest.issues.updateComment({ owner, repo, comment_id: existente.id, body });
+            } else {
+              await github.rest.issues.createComment({ owner, repo, issue_number, body });
+            }
+
+      # Plan inválido bloqueia o PR.
+      - name: Falhar se o plan falhou
+        if: steps.plan.outcome == 'failure'
+        run: |
+          echo "::error::terraform plan falhou. Veja o comentário no PR."
+          exit 1
